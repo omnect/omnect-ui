@@ -117,22 +117,16 @@ struct PublishIdEndpoint {
     endpoint: PublishEndpoint,
 }
 
-// ods does not feed its systemd watchdog while it runs a command, and it raises the
-// watchdog interval while it loads or runs an update. After that interval, systemd
-// stops ods and the request fails.
-const ODS_LOAD_UPDATE_WATCHDOG: Duration = Duration::from_secs(120);
+// ods runs one command at a time and does not feed its systemd watchdog meanwhile. It
+// raises the watchdog interval to this value while it runs an update; after it, systemd
+// stops ods and the request fails. So a command may wait this long for the one before.
 const ODS_RUN_UPDATE_WATCHDOG: Duration = Duration::from_secs(600);
-
+const COMMAND_TIMEOUT_MARGIN: Duration = Duration::from_secs(60);
+// A shorter timeout could report an error for a command that ods still runs later.
+const COMMAND_TIMEOUT: Duration = ODS_RUN_UPDATE_WATCHDOG.saturating_add(COMMAND_TIMEOUT_MARGIN);
 const STATUS_TIMEOUT: Duration = Duration::from_secs(10);
-// ods runs one command at a time, so a command may wait for the one before
-const COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
 // ods sends each published channel in turn and retries each for up to 15 s
 const PUBLISH_TIMEOUT: Duration = Duration::from_secs(120);
-// The update timeouts only catch an ods that hangs without being stopped.
-const UPDATE_TIMEOUT_MARGIN: Duration = Duration::from_secs(60);
-const LOAD_UPDATE_TIMEOUT: Duration =
-    ODS_LOAD_UPDATE_WATCHDOG.saturating_add(UPDATE_TIMEOUT_MARGIN);
-const RUN_UPDATE_TIMEOUT: Duration = ODS_RUN_UPDATE_WATCHDOG.saturating_add(UPDATE_TIMEOUT_MARGIN);
 // must not delay the stop of omnect-ui
 const UNREGISTER_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -142,8 +136,6 @@ struct RequestTimeouts {
     status: Duration,
     command: Duration,
     publish: Duration,
-    load_update: Duration,
-    run_update: Duration,
     unregister: Duration,
 }
 
@@ -153,8 +145,6 @@ impl Default for RequestTimeouts {
             status: STATUS_TIMEOUT,
             command: COMMAND_TIMEOUT,
             publish: PUBLISH_TIMEOUT,
-            load_update: LOAD_UPDATE_TIMEOUT,
-            run_update: RUN_UPDATE_TIMEOUT,
             unregister: UNREGISTER_TIMEOUT,
         }
     }
@@ -364,18 +354,14 @@ impl DeviceServiceClient for OmnectDeviceServiceClient {
         self.post_json(
             Self::LOAD_UPDATE_ENDPOINT,
             load_update,
-            self.timeouts.load_update,
+            self.timeouts.command,
         )
         .await
     }
 
     async fn run_update(&self, run_update: RunUpdate) -> Result<()> {
-        self.post_json(
-            Self::RUN_UPDATE_ENDPOINT,
-            run_update,
-            self.timeouts.run_update,
-        )
-        .await?;
+        self.post_json(Self::RUN_UPDATE_ENDPOINT, run_update, self.timeouts.command)
+            .await?;
         Ok(())
     }
 
@@ -402,14 +388,13 @@ impl DeviceServiceClient for OmnectDeviceServiceClient {
             let url = self.build_url(&format!("{endpoint}/{pkg_name}"));
             info!("DELETE {url}");
 
-            self.client
-                .delete(&url)
-                .timeout(self.timeouts.unregister)
-                .send()
-                .await
-                .context("failed to send DELETE request to unregister endpoint")?
-                .error_for_status()
-                .context("failed to unregister endpoint: server returned error status")?;
+            self.send(
+                self.client.delete(&url),
+                &format!("DELETE {url}"),
+                self.timeouts.unregister,
+            )
+            .await
+            .context("failed to unregister endpoint")?;
         }
         Ok(())
     }
@@ -568,6 +553,9 @@ mod tests {
 
         const SHORT: Duration = Duration::from_millis(100);
         const LONG: Duration = Duration::from_secs(3600);
+        // ends a test that waits for a timeout which is not SHORT
+        const TEST_GUARD: Duration = Duration::from_secs(5);
+        const TIMEOUT_ERROR: &str = "omnect-device-service did not answer within";
 
         /// Client for an ods that accepts connections and never answers. Only the
         /// timeout set by `short` is short, so a request that times out proves that it
@@ -591,8 +579,6 @@ mod tests {
                 status: LONG,
                 command: LONG,
                 publish: LONG,
-                load_update: LONG,
-                run_update: LONG,
                 unregister: LONG,
             };
             short(&mut timeouts);
@@ -608,7 +594,7 @@ mod tests {
         }
 
         async fn expect_timeout<T>(request: impl Future<Output = Result<T>>) -> anyhow::Error {
-            let result = tokio::time::timeout(Duration::from_secs(5), request)
+            let result = tokio::time::timeout(TEST_GUARD, request)
                 .await
                 .expect("request did not use the short timeout");
             let Err(e) = result else {
@@ -634,6 +620,14 @@ mod tests {
             expect_timeout(client.reboot()).await;
             expect_timeout(client.factory_reset(FactoryReset::default())).await;
             expect_timeout(client.reload_network()).await;
+            expect_timeout(client.load_update(LoadUpdate {
+                update_file_path: PathBuf::from("/tmp/update.tar"),
+            }))
+            .await;
+            expect_timeout(client.run_update(RunUpdate {
+                validate_iothub_connection: false,
+            }))
+            .await;
         }
 
         #[tokio::test]
@@ -648,33 +642,16 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn load_update_uses_load_update_timeout() {
-            let (_dir, client) = silent_ods(|t| t.load_update = SHORT);
-            expect_timeout(client.load_update(LoadUpdate {
-                update_file_path: PathBuf::from("/tmp/update.tar"),
-            }))
-            .await;
-        }
-
-        #[tokio::test]
-        async fn run_update_uses_run_update_timeout() {
-            let (_dir, client) = silent_ods(|t| t.run_update = SHORT);
-            expect_timeout(client.run_update(RunUpdate {
-                validate_iothub_connection: false,
-            }))
-            .await;
-        }
-
-        #[tokio::test]
         async fn shutdown_uses_unregister_timeout() {
             let (_dir, client) = silent_ods(|t| t.unregister = SHORT);
-            expect_timeout(client.shutdown()).await;
+            let e = expect_timeout(client.shutdown()).await;
+            assert!(format!("{e:#}").contains(TIMEOUT_ERROR), "got: {e:#}");
         }
 
         #[tokio::test]
         async fn timeout_is_answered_with_gateway_timeout() {
             let (_dir, client) = silent_ods(|t| t.command = SHORT);
-            let result = tokio::time::timeout(Duration::from_secs(5), client.reboot())
+            let result = tokio::time::timeout(TEST_GUARD, client.reboot())
                 .await
                 .expect("request did not use the short timeout");
             let res = handle_service_result(result, "reboot");
@@ -683,7 +660,7 @@ mod tests {
             let body = to_bytes(res.into_body())
                 .await
                 .expect("failed to read body");
-            assert_eq!(body, "omnect-device-service did not answer within 0 s");
+            assert!(body.starts_with(TIMEOUT_ERROR.as_bytes()), "got: {body:?}");
         }
     }
 

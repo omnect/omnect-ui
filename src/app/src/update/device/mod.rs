@@ -227,7 +227,14 @@ mod tests {
     };
 
     /// Body of the backend's 504 answer when omnect-device-service does not answer
-    const ODS_TIMEOUT_ERROR: &str = "omnect-device-service did not answer within 60 s";
+    const ODS_TIMEOUT_ERROR: &str = "omnect-device-service did not answer within 660 s";
+
+    /// Error string the HTTP macros make from the backend's 504 answer
+    fn ods_timeout_error(action: &str) -> String {
+        let rejection =
+            crux_http::testing::rejection::<Vec<u8>>(504, ODS_TIMEOUT_ERROR).unwrap_err();
+        crate::map_http_error(action, &rejection)
+    }
 
     mod reboot {
         use super::*;
@@ -304,7 +311,7 @@ mod tests {
             };
 
             let _ = handle(
-                DeviceEvent::RebootResponse(Err(ODS_TIMEOUT_ERROR.into())),
+                DeviceEvent::RebootResponse(Err(ods_timeout_error("Reboot"))),
                 &mut model,
             );
 
@@ -559,7 +566,7 @@ mod tests {
             };
 
             let _ = handle(
-                DeviceEvent::RunUpdateResponse(Err(ODS_TIMEOUT_ERROR.into())),
+                DeviceEvent::RunUpdateResponse(Err(ods_timeout_error("Run update"))),
                 &mut model,
             );
 
