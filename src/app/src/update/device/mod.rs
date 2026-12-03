@@ -226,6 +226,16 @@ mod tests {
         types::{DeviceOperationState, UploadState},
     };
 
+    /// Body of the backend's 504 answer when omnect-device-service does not answer
+    const ODS_TIMEOUT_ERROR: &str = "omnect-device-service did not answer within 660 s";
+
+    /// Error string the HTTP macros make from the backend's 504 answer
+    fn ods_timeout_error(action: &str) -> String {
+        let rejection =
+            crux_http::testing::rejection::<Vec<u8>>(504, ODS_TIMEOUT_ERROR).unwrap_err();
+        crate::map_http_error(action, &rejection)
+    }
+
     mod reboot {
         use super::*;
         use crate::types::DEFAULT_REBOOT_TIMEOUT_SECS;
@@ -290,6 +300,24 @@ mod tests {
             assert!(!model.is_loading);
             assert_eq!(model.device_operation_state, DeviceOperationState::Idle);
             assert_eq!(model.error_message, Some("Permission denied".into()));
+            assert!(!model.overlay_spinner.is_visible());
+        }
+
+        #[test]
+        fn device_service_timeout_sets_error() {
+            let mut model = Model {
+                is_loading: true,
+                ..Default::default()
+            };
+
+            let _ = handle(
+                DeviceEvent::RebootResponse(Err(ods_timeout_error("Reboot"))),
+                &mut model,
+            );
+
+            assert!(!model.is_loading);
+            assert_eq!(model.device_operation_state, DeviceOperationState::Idle);
+            assert_eq!(model.error_message, Some(ODS_TIMEOUT_ERROR.into()));
             assert!(!model.overlay_spinner.is_visible());
         }
     }
@@ -527,6 +555,25 @@ mod tests {
                 model.success_message,
                 Some("Update installed, initiating reboot (connection lost)...".into())
             );
+        }
+
+        #[test]
+        fn device_service_timeout_sets_error() {
+            let mut model = Model {
+                is_loading: true,
+                overlay_spinner: OverlaySpinnerState::new("Installing update..."),
+                ..Default::default()
+            };
+
+            let _ = handle(
+                DeviceEvent::RunUpdateResponse(Err(ods_timeout_error("Run update"))),
+                &mut model,
+            );
+
+            assert!(!model.is_loading);
+            assert_eq!(model.device_operation_state, DeviceOperationState::Idle);
+            assert_eq!(model.error_message, Some(ODS_TIMEOUT_ERROR.into()));
+            assert!(!model.overlay_spinner.is_visible());
         }
     }
 }
