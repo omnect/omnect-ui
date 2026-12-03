@@ -82,7 +82,8 @@ impl ServiceResultResponse for crate::services::network::SetNetworkConfigRespons
 /// * `operation` - Context message describing the operation
 ///
 /// # Returns
-/// * `HttpResponse` - The `ServiceResultResponse` (`HttpResponse::Ok` or `HttpResponse::InternalServerError`)
+/// * `HttpResponse` - The `ServiceResultResponse`, `HttpResponse::GatewayTimeout` if a request to a
+///   local service timed out, otherwise `HttpResponse::InternalServerError`
 pub fn handle_service_result<T>(result: Result<T>, operation: &str) -> HttpResponse
 where
     T: ServiceResultResponse,
@@ -91,9 +92,23 @@ where
         Ok(data) => data.into_response(),
         Err(e) => {
             error!("{operation} failed: {e:#}");
-            HttpResponse::InternalServerError().body(e.to_string())
+            if is_timeout(&e) {
+                HttpResponse::GatewayTimeout().body(e.to_string())
+            } else {
+                HttpResponse::InternalServerError().body(e.to_string())
+            }
         }
     }
+}
+
+/// Returns true if the error was caused by a request timeout
+#[must_use]
+pub fn is_timeout(e: &anyhow::Error) -> bool {
+    e.chain().any(|cause| {
+        cause
+            .downcast_ref::<reqwest::Error>()
+            .is_some_and(reqwest::Error::is_timeout)
+    })
 }
 
 /// Handle HTTP response by checking status and extracting body
