@@ -14,12 +14,17 @@ use serde::{Deserialize, Serialize};
 use std::{fs::File, io::Write, time::Duration};
 
 // aziot-edged loads the edge CA key from aziot-keyd and then creates the certificate with
-// aziot-certd. It tries each of these requests twice, each time with a 30 s timeout and 3 s in
-// between.
-const KEYD_CERTD_REQUEST_MAX: Duration = Duration::from_secs(2 * 30 + 3);
+// aziot-certd. It tries each of these requests again after a pause when it fails.
+const EDGED_REQUESTS: u32 = 2;
+const KEYD_CERTD_TRIES: u32 = 2;
+const KEYD_CERTD_TIMEOUT: Duration = Duration::from_secs(30);
+const KEYD_CERTD_RETRY_PAUSE: Duration = Duration::from_secs(3);
+const KEYD_CERTD_REQUEST_MAX: Duration = KEYD_CERTD_TIMEOUT
+    .saturating_mul(KEYD_CERTD_TRIES)
+    .saturating_add(KEYD_CERTD_RETRY_PAUSE.saturating_mul(KEYD_CERTD_TRIES - 1));
 const REQUEST_TIMEOUT_MARGIN: Duration = Duration::from_secs(30);
 const CERTIFICATE_REQUEST_TIMEOUT: Duration = KEYD_CERTD_REQUEST_MAX
-    .saturating_mul(2)
+    .saturating_mul(EDGED_REQUESTS)
     .saturating_add(REQUEST_TIMEOUT_MARGIN);
 
 // Public payload for passing to certificate creation

@@ -97,8 +97,6 @@ where
     }
 }
 
-/// Answer for a failed request to a local service: `HttpResponse::GatewayTimeout` if the
-/// request timed out, otherwise `HttpResponse::InternalServerError`
 #[must_use]
 pub fn service_error_response(e: &anyhow::Error) -> HttpResponse {
     if is_timeout(e) {
@@ -120,8 +118,8 @@ pub fn is_timeout(e: &anyhow::Error) -> bool {
 
 /// Send a request to a local service and return the response body
 ///
-/// A timeout error gets the outermost context "`service` did not answer within N s", which is
-/// the text the UI shows.
+/// A timeout error gets the outermost context "`service` did not answer within N s", so the
+/// error text that the API returns names the service and the timeout.
 pub async fn send_with_timeout(
     request: RequestBuilder,
     description: &str,
