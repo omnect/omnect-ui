@@ -11,7 +11,7 @@ use serde_valid::Validate;
 use std::{
     fs,
     io::ErrorKind,
-    path::Path,
+    path::{Path, PathBuf},
     time::{Duration, SystemTime},
 };
 use tokio::{sync::broadcast, time::sleep};
@@ -22,7 +22,7 @@ use tokio::{sync::broadcast, time::sleep};
 
 macro_rules! network_path {
     ($filename:expr) => {
-        Path::new("/network/").join($filename)
+        network_dir().join($filename)
     };
 }
 
@@ -59,6 +59,16 @@ static SERVER_RESTART_TX: std::sync::OnceLock<broadcast::Sender<()>> = std::sync
 // ============================================================================
 // Helpers
 // ============================================================================
+
+#[cfg(not(any(test, feature = "mock")))]
+fn network_dir() -> PathBuf {
+    PathBuf::from("/network/")
+}
+
+#[cfg(any(test, feature = "mock"))]
+fn network_dir() -> PathBuf {
+    std::env::temp_dir().join("omnect-ui-test").join("network")
+}
 
 fn rollback_timeout_secs() -> u64 {
     SettingsService::get().network_rollback_timeout_secs.into()
@@ -124,15 +134,8 @@ impl NetworkConfigService {
         let enable_rollback = request.enable_rollback.unwrap_or(false);
         let switching_to_dhcp = request.switching_to_dhcp;
 
-        if let Err(err1) =
-            Self::apply_network_config(service_client, request, enable_rollback, switching_to_dhcp)
-                .await
-        {
-            if let Err(err2) = Self::rollback_network_config(&request.name) {
-                error!("failed to rollback network config: {err2:#}");
-            }
-            return Err(err1);
-        }
+        Self::apply_network_config(service_client, request, enable_rollback, switching_to_dhcp)
+            .await?;
 
         Ok(SetNetworkConfigResponse {
             rollback_timeout_seconds: rollback_timeout_secs(),
@@ -217,17 +220,43 @@ impl NetworkConfigService {
 
     /// Rollback network configuration to the previous backup
     ///
+    /// Without a backup, the interface used a config file outside of the network directory
+    /// before, so removing the written config file brings that one back.
+    ///
     /// # Arguments
     /// * `network_name` - Name of the network interface to rollback
     ///
     /// # Returns
     /// Result indicating success or failure
-    fn rollback_network_config(network_name: &String) -> Result<()> {
+    fn rollback_network_config(network_name: &str) -> Result<()> {
         let config_file = network_config_file!(network_name);
         let backup_file = network_backup_file!(network_name);
 
-        Self::rename_if_exists(&backup_file, &config_file)?;
+        if !Self::rename_if_exists(&backup_file, &config_file)? {
+            Self::remove_if_exists(&config_file)?;
+        }
         Ok(())
+    }
+
+    /// Restore the previous network configuration and let systemd-networkd load it
+    ///
+    /// Errors are only logged, so that the caller can return the error that caused the restore.
+    #[allow(clippy::future_not_send)]
+    async fn restore_network_config<T>(service_client: &T, network_name: &str)
+    where
+        T: DeviceServiceClient,
+    {
+        info!("restore previous network config of {network_name}");
+
+        if let Err(e) = Self::rollback_network_config(network_name) {
+            error!("failed to restore network config: {e:#}");
+            return;
+        }
+
+        // The failed reload may have loaded the new config already.
+        if let Err(e) = service_client.reload_network().await {
+            error!("failed to reload restored network config: {e:#}");
+        }
     }
 
     /// Atomically copy a file if it exists
@@ -247,6 +276,15 @@ impl NetworkConfigService {
                 src.display(),
                 dest.display()
             )),
+        }
+    }
+
+    /// Remove a file if it exists
+    fn remove_if_exists(path: &Path) -> Result<()> {
+        match fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e).context(format!("failed to remove {}", path.display())),
         }
     }
 
@@ -316,6 +354,33 @@ impl NetworkConfigService {
         info!("apply network config");
 
         Self::backup_current_network_config(service_client, &network.name).await?;
+
+        if let Err(e) = Self::activate_network_config(
+            service_client,
+            network,
+            enable_rollback,
+            switching_to_dhcp,
+        )
+        .await
+        {
+            Self::restore_network_config(service_client, &network.name).await;
+            return Err(e);
+        }
+
+        Ok(())
+    }
+
+    /// Write the network configuration and let systemd-networkd load it
+    #[allow(clippy::future_not_send)]
+    async fn activate_network_config<T>(
+        service_client: &T,
+        network: &NetworkConfigRequest,
+        enable_rollback: bool,
+        switching_to_dhcp: bool,
+    ) -> Result<()>
+    where
+        T: DeviceServiceClient,
+    {
         Self::write_network_config(network)?;
         service_client.reload_network().await?;
 
@@ -354,6 +419,9 @@ impl NetworkConfigService {
 
         if !Self::copy_if_exists(&config_file, &backup_file)? {
             info!("current config file not found ({network_name})");
+
+            // a backup left from an earlier change is not the current config
+            Self::remove_if_exists(&backup_file)?;
 
             let status = service_client
                 .status()
@@ -701,6 +769,154 @@ mod tests {
             // and completes correctly when the rollback file is missing.
             let result = NetworkConfigService::process_pending_rollback(service_client).await;
             assert!(result.is_ok());
+        }
+    }
+
+    mod restore_on_error {
+        use super::*;
+        use crate::omnect_device_service_client::{MockDeviceServiceClient, Status};
+        use mockall::Sequence;
+
+        const OLD_CONFIG: &str = "[Match]\nName=old\n";
+        const RELOAD_ERROR: &str = "reload failed";
+
+        /// Removes the files of `name` from an earlier run, returns the config and backup path
+        fn clean_files(name: &str) -> (PathBuf, PathBuf) {
+            fs::create_dir_all(network_dir()).expect("failed to create network dir");
+            let config_file = network_config_file!(name);
+            let backup_file = network_backup_file!(name);
+            for file in [&config_file, &backup_file] {
+                NetworkConfigService::remove_if_exists(file).expect("failed to remove file");
+            }
+            (config_file, backup_file)
+        }
+
+        fn request(name: &str) -> NetworkConfigRequest {
+            NetworkConfigRequest {
+                name: name.to_string(),
+                ..create_valid_static_config()
+            }
+        }
+
+        /// Client whose reloads return `results` in this order, `true` meaning success
+        fn client_with_reloads(results: &[bool]) -> MockDeviceServiceClient {
+            let mut client = MockDeviceServiceClient::new();
+            let mut seq = Sequence::new();
+            for &ok in results {
+                client
+                    .expect_reload_network()
+                    .times(1)
+                    .in_sequence(&mut seq)
+                    .returning(move || {
+                        Box::pin(async move {
+                            if ok {
+                                Ok(())
+                            } else {
+                                Err(anyhow::anyhow!(RELOAD_ERROR))
+                            }
+                        })
+                    });
+            }
+            client
+        }
+
+        /// Status in which `name` uses a config file outside of the network directory
+        fn expect_status_outside_network_dir(client: &mut MockDeviceServiceClient, name: &str) {
+            let status = serde_json::json!({
+                "NetworkStatus": {"network_status": [{
+                    "online": true,
+                    "ipv4": {"addrs": []},
+                    "file": "/lib/systemd/network/80-wired.network",
+                    "name": name,
+                }]},
+                "SystemInfo": {"fleet_id": null, "omnect_device_service_version": "0.46.1"},
+                "UpdateValidationStatus": {"status": "Succeeded"},
+            });
+            client.expect_status().returning(move || {
+                let status: Status =
+                    serde_json::from_value(status.clone()).expect("invalid status");
+                Box::pin(async move { Ok(status) })
+            });
+        }
+
+        #[tokio::test]
+        async fn failed_reload_restores_and_reloads_previous_config() {
+            let (config_file, backup_file) = clean_files("restore0");
+            fs::write(&config_file, OLD_CONFIG).expect("failed to write config");
+            let client = client_with_reloads(&[false, true]);
+
+            let result =
+                NetworkConfigService::set_network_config(&client, &request("restore0")).await;
+
+            assert_eq!(result.unwrap_err().to_string(), RELOAD_ERROR);
+            assert_eq!(fs::read_to_string(&config_file).unwrap(), OLD_CONFIG);
+            assert!(!backup_file.exists());
+        }
+
+        #[tokio::test]
+        async fn failed_second_reload_returns_first_error() {
+            let (config_file, _) = clean_files("restore1");
+            fs::write(&config_file, OLD_CONFIG).expect("failed to write config");
+            let client = client_with_reloads(&[false, false]);
+
+            let result =
+                NetworkConfigService::set_network_config(&client, &request("restore1")).await;
+
+            assert_eq!(result.unwrap_err().to_string(), RELOAD_ERROR);
+            assert_eq!(fs::read_to_string(&config_file).unwrap(), OLD_CONFIG);
+        }
+
+        #[tokio::test]
+        async fn failed_reload_removes_config_without_backup() {
+            let (config_file, _) = clean_files("restore2");
+            let mut client = client_with_reloads(&[false, true]);
+            expect_status_outside_network_dir(&mut client, "restore2");
+
+            let result =
+                NetworkConfigService::set_network_config(&client, &request("restore2")).await;
+
+            assert!(result.is_err());
+            assert!(!config_file.exists());
+        }
+
+        #[tokio::test]
+        async fn backup_from_earlier_change_is_not_restored() {
+            let (config_file, backup_file) = clean_files("restore3");
+            fs::write(&backup_file, OLD_CONFIG).expect("failed to write backup");
+            let mut client = client_with_reloads(&[false, true]);
+            expect_status_outside_network_dir(&mut client, "restore3");
+
+            let result =
+                NetworkConfigService::set_network_config(&client, &request("restore3")).await;
+
+            assert!(result.is_err());
+            assert!(!config_file.exists());
+            assert!(!backup_file.exists());
+        }
+
+        #[tokio::test]
+        async fn successful_reload_keeps_new_config() {
+            let (config_file, backup_file) = clean_files("restore4");
+            fs::write(&config_file, OLD_CONFIG).expect("failed to write config");
+            let client = client_with_reloads(&[true]);
+
+            let result =
+                NetworkConfigService::set_network_config(&client, &request("restore4")).await;
+
+            assert!(result.is_ok());
+            let config = fs::read_to_string(&config_file).unwrap();
+            assert!(config.contains("192.168.1.101/24"), "got: {config}");
+            assert_eq!(fs::read_to_string(&backup_file).unwrap(), OLD_CONFIG);
+        }
+
+        #[test]
+        fn rollback_without_backup_removes_config() {
+            let (config_file, _) = clean_files("restore5");
+            fs::write(&config_file, OLD_CONFIG).expect("failed to write config");
+
+            NetworkConfigService::rollback_network_config("restore5").expect("rollback failed");
+
+            assert!(!config_file.exists());
         }
     }
 
