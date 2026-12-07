@@ -38,6 +38,13 @@ macro_rules! network_backup_file {
     };
 }
 
+// Marks that the interface had no config file of its own before the change
+macro_rules! network_no_config_marker {
+    ($name:expr) => {
+        network_path!(format!("10-{}.network.none", $name))
+    };
+}
+
 macro_rules! network_rollback_file {
     () => {
         Path::new("/tmp/network_rollback.json")
@@ -184,11 +191,11 @@ impl NetworkConfigService {
 
             info!("rollback: {rollback:?}");
             Self::rollback_network_config(&rollback.network_config.name)?;
-            // A second rollback finds no backup and would remove the restored config file.
-            clear_rollback!();
             service_client.reload_network().await?;
             Self::mark_rollback_occurred()?;
             Self::trigger_server_restart()?;
+
+            clear_rollback!();
         } else {
             info!("no rollback found");
         }
@@ -220,8 +227,8 @@ impl NetworkConfigService {
 
     /// Rollback network configuration to the previous backup
     ///
-    /// Without a backup, the interface used a config file outside of the network directory
-    /// before, so removing the written config file brings that one back.
+    /// If the interface had no config file of its own before, removing the written one brings
+    /// back the config it used. Without backup and marker, the rollback is done already.
     ///
     /// # Arguments
     /// * `network_name` - Name of the network interface to rollback
@@ -231,9 +238,11 @@ impl NetworkConfigService {
     fn rollback_network_config(network_name: &str) -> Result<()> {
         let config_file = network_config_file!(network_name);
         let backup_file = network_backup_file!(network_name);
+        let no_config_marker = network_no_config_marker!(network_name);
 
-        if !Self::rename_if_exists(&backup_file, &config_file)? {
+        if !Self::rename_if_exists(&backup_file, &config_file)? && no_config_marker.exists() {
             Self::remove_if_exists(&config_file)?;
+            Self::remove_if_exists(&no_config_marker)?;
         }
         Ok(())
     }
@@ -416,12 +425,14 @@ impl NetworkConfigService {
 
         let config_file = network_config_file!(&network_name);
         let backup_file = network_backup_file!(&network_name);
+        let no_config_marker = network_no_config_marker!(&network_name);
+
+        // left from an earlier change
+        Self::remove_if_exists(&backup_file)?;
+        Self::remove_if_exists(&no_config_marker)?;
 
         if !Self::copy_if_exists(&config_file, &backup_file)? {
             info!("current config file not found ({network_name})");
-
-            // a backup left from an earlier change is not the current config
-            Self::remove_if_exists(&backup_file)?;
 
             let status = service_client
                 .status()
@@ -453,6 +464,8 @@ impl NetworkConfigService {
                     "no backup: {} is not in the network directory",
                     config_file.display()
                 );
+                fs::write(&no_config_marker, "")
+                    .context(format!("failed to write {}", no_config_marker.display()))?;
             }
         }
 
@@ -784,7 +797,7 @@ mod tests {
             fs::create_dir_all(network_dir()).expect("failed to create network dir");
             let config_file = network_config_file!(name);
             let backup_file = network_backup_file!(name);
-            for file in [&config_file, &backup_file] {
+            for file in [&config_file, &backup_file, &network_no_config_marker!(name)] {
                 NetworkConfigService::remove_if_exists(file).expect("failed to remove file");
             }
             (config_file, backup_file)
@@ -891,6 +904,7 @@ mod tests {
             assert!(result.is_err());
             assert!(!config_file.exists());
             assert!(!backup_file.exists());
+            assert!(!network_no_config_marker!("restore3").exists());
         }
 
         #[tokio::test]
@@ -909,13 +923,27 @@ mod tests {
         }
 
         #[test]
-        fn rollback_without_backup_removes_config() {
+        fn rollback_without_own_config_removes_config() {
             let (config_file, _) = clean_files("restore5");
             fs::write(&config_file, OLD_CONFIG).expect("failed to write config");
+            fs::write(network_no_config_marker!("restore5"), "").expect("failed to write marker");
 
             NetworkConfigService::rollback_network_config("restore5").expect("rollback failed");
 
             assert!(!config_file.exists());
+            assert!(!network_no_config_marker!("restore5").exists());
+        }
+
+        #[test]
+        fn second_rollback_keeps_restored_config() {
+            let (config_file, backup_file) = clean_files("restore6");
+            fs::write(&config_file, "[Match]\nName=new\n").expect("failed to write config");
+            fs::write(&backup_file, OLD_CONFIG).expect("failed to write backup");
+
+            NetworkConfigService::rollback_network_config("restore6").expect("rollback failed");
+            NetworkConfigService::rollback_network_config("restore6").expect("rollback failed");
+
+            assert_eq!(fs::read_to_string(&config_file).unwrap(), OLD_CONFIG);
         }
     }
 
