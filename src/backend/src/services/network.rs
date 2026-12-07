@@ -184,11 +184,11 @@ impl NetworkConfigService {
 
             info!("rollback: {rollback:?}");
             Self::rollback_network_config(&rollback.network_config.name)?;
+            // A second rollback finds no backup and would remove the restored config file.
+            clear_rollback!();
             service_client.reload_network().await?;
             Self::mark_rollback_occurred()?;
             Self::trigger_server_restart()?;
-
-            clear_rollback!();
         } else {
             info!("no rollback found");
         }
@@ -449,10 +449,9 @@ impl NetworkConfigService {
             log::debug!("config file is {}", config_file.display());
 
             if !Self::copy_if_exists(&config_file, &backup_file)? {
-                error!(
-                    "failed to copy {} to {}",
-                    config_file.display(),
-                    backup_file.display()
+                info!(
+                    "no backup: {} is not in the network directory",
+                    config_file.display()
                 );
             }
         }
@@ -778,7 +777,7 @@ mod tests {
         use mockall::Sequence;
 
         const OLD_CONFIG: &str = "[Match]\nName=old\n";
-        const RELOAD_ERROR: &str = "reload failed";
+        const FIRST_RELOAD_ERROR: &str = "reload 0 failed";
 
         /// Removes the files of `name` from an earlier run, returns the config and backup path
         fn clean_files(name: &str) -> (PathBuf, PathBuf) {
@@ -802,7 +801,7 @@ mod tests {
         fn client_with_reloads(results: &[bool]) -> MockDeviceServiceClient {
             let mut client = MockDeviceServiceClient::new();
             let mut seq = Sequence::new();
-            for &ok in results {
+            for (n, &ok) in results.iter().enumerate() {
                 client
                     .expect_reload_network()
                     .times(1)
@@ -812,7 +811,7 @@ mod tests {
                             if ok {
                                 Ok(())
                             } else {
-                                Err(anyhow::anyhow!(RELOAD_ERROR))
+                                Err(anyhow::anyhow!("reload {n} failed"))
                             }
                         })
                     });
@@ -848,7 +847,7 @@ mod tests {
             let result =
                 NetworkConfigService::set_network_config(&client, &request("restore0")).await;
 
-            assert_eq!(result.unwrap_err().to_string(), RELOAD_ERROR);
+            assert_eq!(result.unwrap_err().to_string(), FIRST_RELOAD_ERROR);
             assert_eq!(fs::read_to_string(&config_file).unwrap(), OLD_CONFIG);
             assert!(!backup_file.exists());
         }
@@ -862,7 +861,7 @@ mod tests {
             let result =
                 NetworkConfigService::set_network_config(&client, &request("restore1")).await;
 
-            assert_eq!(result.unwrap_err().to_string(), RELOAD_ERROR);
+            assert_eq!(result.unwrap_err().to_string(), FIRST_RELOAD_ERROR);
             assert_eq!(fs::read_to_string(&config_file).unwrap(), OLD_CONFIG);
         }
 
