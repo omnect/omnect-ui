@@ -118,13 +118,16 @@ async function mockWifiSavedNetworks(page: Page, networks: any[] = []) {
   });
 }
 
-async function mockWifiForget(page: Page) {
+async function mockWifiForget(
+  page: Page,
+  response = { status: 200, body: JSON.stringify({ status: 'ok' }) },
+) {
   await page.route('**/wifi/networks/forget', async (route) => {
     if (route.request().method() === 'POST') {
       await route.fulfill({
-        status: 200,
-        contentType: 'application/json',
-        body: JSON.stringify({ status: 'ok' }),
+        status: response.status,
+        contentType: response.status === 200 ? 'application/json' : 'text/plain',
+        body: response.body,
       });
     } else {
       await route.continue();
@@ -434,6 +437,24 @@ test.describe('WiFi Management', () => {
     // OldNetwork should disappear
     await expect(page.locator('[data-cy="wifi-saved-OldNetwork"]')).not.toBeVisible({ timeout: 10000 });
     await expect(page.locator('[data-cy="wifi-saved-HomeNetwork"]')).toBeVisible();
+  });
+
+  test('failed forget shows the error', async ({ page }) => {
+    const timeoutError = 'wifi-commissioning-service did not answer within 10 s';
+    await setupMocks(page);
+    await page.unroute('**/wifi/networks');
+    await mockWifiSavedNetworks(page, savedNetworks);
+    await mockWifiForget(page, { status: 504, body: timeoutError });
+    await loginAndNavigateWith(page);
+
+    await page.getByRole('tab', { name: /wlan0/i }).click();
+    await expect(page.locator('[data-cy="wifi-saved-OldNetwork"]')).toBeVisible({ timeout: 10000 });
+
+    await page.locator('[data-cy="wifi-forget-OldNetwork"]').click();
+    await page.locator('[data-cy=wifi-forget-confirm-button]').click();
+
+    await expect(page.getByText(timeoutError)).toBeVisible({ timeout: 10000 });
+    await expect(page.locator('[data-cy="wifi-saved-OldNetwork"]')).toBeVisible();
   });
 });
 
