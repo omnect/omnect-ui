@@ -128,6 +128,7 @@ pub fn handle(event: WifiEvent, model: &mut Model) -> Command<Effect, Event> {
         }
 
         WifiEvent::ScanResponse(result) => {
+            model.stop_loading();
             if let Err(e) = result {
                 with_ready_state!(
                     model,
@@ -289,6 +290,7 @@ pub fn handle(event: WifiEvent, model: &mut Model) -> Command<Effect, Event> {
         }
 
         WifiEvent::ConnectResponse(result) => {
+            model.stop_loading();
             if let Err(e) = result {
                 with_ready_state!(
                     model,
@@ -305,7 +307,6 @@ pub fn handle(event: WifiEvent, model: &mut Model) -> Command<Effect, Event> {
                 )
             } else {
                 // Connect accepted; schedule first poll tick
-                model.stop_loading();
                 Command::all([render(), schedule_connect_poll()])
             }
         }
@@ -649,6 +650,16 @@ mod tests {
         }
 
         #[test]
+        fn scan_response_clears_loading() {
+            for result in [Ok(()), Err("scan failed".to_string())] {
+                let mut model = model_with_ready_state();
+                model.start_loading();
+                let _ = handle(WifiEvent::ScanResponse(result), &mut model);
+                assert!(!model.is_loading);
+            }
+        }
+
+        #[test]
         fn scan_poll_increments_attempt() {
             let mut model = model_with_ready_state();
             // Set scanning state
@@ -832,6 +843,17 @@ mod tests {
                     WifiConnectionState::Failed(msg) if msg == "auth failed"
                 ));
             }
+        }
+
+        #[test]
+        fn connect_error_clears_loading() {
+            let mut model = model_with_ready_state();
+            model.start_loading();
+            let _ = handle(
+                WifiEvent::ConnectResponse(Err("auth failed".to_string())),
+                &mut model,
+            );
+            assert!(!model.is_loading);
         }
 
         #[test]
