@@ -445,13 +445,14 @@ impl NetworkConfigService {
             );
 
             // find network file
-            let file_name = status
+            let file = &status
                 .network_status
                 .network_interfaces
                 .iter()
                 .find(|iface| iface.name == *network_name)
                 .context("failed to find network interface")?
-                .file
+                .file;
+            let file_name = file
                 .file_name()
                 .context("failed to get network file name")?;
 
@@ -461,8 +462,8 @@ impl NetworkConfigService {
 
             if !Self::copy_if_exists(&config_file, &backup_file)? {
                 info!(
-                    "no backup: {} is not in the network directory",
-                    config_file.display()
+                    "no backup: {network_name} uses {}, which is not in the network directory",
+                    file.display()
                 );
                 fs::write(&no_config_marker, "")
                     .context(format!("failed to write {}", no_config_marker.display()))?;
