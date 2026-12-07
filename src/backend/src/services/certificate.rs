@@ -58,7 +58,7 @@ impl CertificateService {
     /// Create a module certificate from IoT Edge workload API
     ///
     /// # Arguments
-    /// * `service_client` - Device service client for retrieving IP address
+    /// * `payload` - Common name of the certificate
     ///
     /// # Returns
     /// Result indicating success or failure
@@ -71,7 +71,7 @@ impl CertificateService {
     /// Create a module certificate from `IoT` Edge workload API
     ///
     /// # Arguments
-    /// * `service_client` - Device service client for retrieving IP address
+    /// * `payload` - Common name of the certificate
     ///
     /// # Returns
     /// Result indicating success or failure
