@@ -1,8 +1,8 @@
 use actix_web::HttpResponse;
 use anyhow::{Context, Result, ensure};
 use log::error;
-use reqwest::{Client, Response};
-use std::path::Path;
+use reqwest::{Client, RequestBuilder, Response};
+use std::{path::Path, time::Duration};
 
 /// Create a Unix socket client for local service communication
 ///
@@ -92,12 +92,19 @@ where
         Ok(data) => data.into_response(),
         Err(e) => {
             error!("{operation} failed: {e:#}");
-            if is_timeout(&e) {
-                HttpResponse::GatewayTimeout().body(e.to_string())
-            } else {
-                HttpResponse::InternalServerError().body(e.to_string())
-            }
+            service_error_response(&e)
         }
+    }
+}
+
+/// Answer for a failed request to a local service: `HttpResponse::GatewayTimeout` if the
+/// request timed out, otherwise `HttpResponse::InternalServerError`
+#[must_use]
+pub fn service_error_response(e: &anyhow::Error) -> HttpResponse {
+    if is_timeout(e) {
+        HttpResponse::GatewayTimeout().body(e.to_string())
+    } else {
+        HttpResponse::InternalServerError().body(e.to_string())
     }
 }
 
@@ -108,6 +115,39 @@ pub fn is_timeout(e: &anyhow::Error) -> bool {
         cause
             .downcast_ref::<reqwest::Error>()
             .is_some_and(reqwest::Error::is_timeout)
+    })
+}
+
+/// Send a request to a local service and return the response body
+///
+/// A timeout error gets the outermost context "`service` did not answer within N s", which is
+/// the text the UI shows.
+pub async fn send_with_timeout(
+    request: RequestBuilder,
+    description: &str,
+    service: &str,
+    timeout: Duration,
+) -> Result<String> {
+    let result = async {
+        let res = request
+            .timeout(timeout)
+            .send()
+            .await
+            .context(format!("failed to send {description}"))?;
+
+        handle_http_response(res, description).await
+    }
+    .await;
+
+    result.map_err(|e| {
+        if is_timeout(&e) {
+            e.context(format!(
+                "{service} did not answer within {} s",
+                timeout.as_secs()
+            ))
+        } else {
+            e
+        }
     })
 }
 
@@ -133,6 +173,34 @@ pub async fn handle_http_response(res: Response, context_msg: &str) -> Result<St
     );
 
     Ok(body)
+}
+
+/// Unix socket that accepts connections and never answers
+#[cfg(test)]
+pub mod silent_socket {
+    use std::path::PathBuf;
+    use tempfile::TempDir;
+    use tokio::net::UnixListener;
+
+    /// Returns the directory that holds the socket (keep it alive) and the socket path
+    #[must_use]
+    pub fn bind() -> (TempDir, PathBuf) {
+        let dir = TempDir::new().expect("failed to create temp dir");
+        let path = dir.path().join("silent.sock");
+        let listener = UnixListener::bind(&path).expect("failed to bind socket");
+
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                // keep the connection open without answering
+                tokio::spawn(async move {
+                    let _stream = stream;
+                    std::future::pending::<()>().await;
+                });
+            }
+        });
+
+        (dir, path)
+    }
 }
 
 #[cfg(test)]

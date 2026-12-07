@@ -6,12 +6,21 @@
 
 use crate::{
     config::AppConfig,
-    http_client::{handle_http_response, unix_socket_client},
+    http_client::{send_with_timeout, unix_socket_client},
 };
 use anyhow::{Context, Result};
 use log::info;
 use serde::{Deserialize, Serialize};
-use std::{fs::File, io::Write};
+use std::{fs::File, io::Write, time::Duration};
+
+// aziot-edged loads the edge CA key from aziot-keyd and then creates the certificate with
+// aziot-certd. It tries each of these requests twice, each time with a 30 s timeout and 3 s in
+// between.
+const KEYD_CERTD_REQUEST_MAX: Duration = Duration::from_secs(2 * 30 + 3);
+const REQUEST_TIMEOUT_MARGIN: Duration = Duration::from_secs(30);
+const CERTIFICATE_REQUEST_TIMEOUT: Duration = KEYD_CERTD_REQUEST_MAX
+    .saturating_mul(2)
+    .saturating_add(REQUEST_TIMEOUT_MARGIN);
 
 // Public payload for passing to certificate creation
 #[derive(Debug, Serialize)]
@@ -66,24 +75,18 @@ impl CertificateService {
         info!("create module certificate");
 
         let iot_edge = &AppConfig::get().iot_edge;
-        let client = unix_socket_client(&iot_edge.workload_uri)?;
-        let url = format!(
-            "http://localhost/modules/{}/genid/{}/certificate/server?api-version={}",
+        let path = format!(
+            "/modules/{}/genid/{}/certificate/server?api-version={}",
             iot_edge.module_id, iot_edge.module_generation_id, iot_edge.api_version
         );
+        let response = Self::request_certificate(
+            &iot_edge.workload_uri,
+            &path,
+            &payload,
+            CERTIFICATE_REQUEST_TIMEOUT,
+        )
+        .await?;
 
-        info!("POST {url} with payload: {payload:?}");
-
-        let res = client
-            .post(&url)
-            .json(&payload)
-            .send()
-            .await
-            .context("failed to send certificate request")?;
-
-        let body = handle_http_response(res, "certificate request").await?;
-        let response: CreateCertResponse =
-            serde_json::from_str(&body).context("failed to parse certificate response")?;
         let paths = &AppConfig::get().certificate;
         let mut cert_file =
             File::create(&paths.cert_path).context("failed to create certificate file")?;
@@ -96,5 +99,61 @@ impl CertificateService {
         key_file
             .write_all(response.private_key.bytes.as_bytes())
             .context("failed to write private key")
+    }
+
+    /// Request a server certificate from the `IoT` Edge workload API
+    async fn request_certificate(
+        workload_uri: &str,
+        path: &str,
+        payload: &CreateCertPayload,
+        timeout: Duration,
+    ) -> Result<CreateCertResponse> {
+        let client = unix_socket_client(workload_uri)?;
+        let url = format!("http://localhost{path}");
+
+        info!("POST {url} with payload: {payload:?}");
+
+        let body = send_with_timeout(
+            client.post(&url).json(payload),
+            "certificate request",
+            "IoT Edge workload API",
+            timeout,
+        )
+        .await?;
+
+        serde_json::from_str(&body).context("failed to parse certificate response")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::http_client::{is_timeout, silent_socket};
+
+    #[tokio::test]
+    async fn certificate_request_times_out() {
+        const SHORT: Duration = Duration::from_millis(100);
+        const TEST_GUARD: Duration = Duration::from_secs(5);
+
+        let (_dir, path) = silent_socket::bind();
+        let payload = CreateCertPayload {
+            common_name: "192.168.0.1".to_string(),
+        };
+        let request = CertificateService::request_certificate(
+            path.to_str().expect("invalid socket path"),
+            "/modules/omnect-ui/genid/1/certificate/server?api-version=2019-01-30",
+            &payload,
+            SHORT,
+        );
+
+        let e = tokio::time::timeout(TEST_GUARD, request)
+            .await
+            .expect("request did not use the timeout")
+            .expect_err("request to a silent workload API must fail");
+        assert!(is_timeout(&e), "expected a timeout, got: {e:#}");
+        assert_eq!(
+            e.to_string(),
+            "IoT Edge workload API did not answer within 0 s"
+        );
     }
 }

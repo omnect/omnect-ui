@@ -472,8 +472,7 @@ pub fn handle(event: WifiEvent, model: &mut Model) -> Command<Effect, Event> {
         WifiEvent::ForgetNetworkResponse(result) => {
             model.stop_loading();
             if let Err(e) = result {
-                log::error!("Failed to forget network: {e}");
-                render()
+                model.set_error_and_render(e)
             } else {
                 // Auto-refresh saved networks and status after forget
                 Command::all([
@@ -928,13 +927,18 @@ mod tests {
         use super::*;
 
         #[test]
-        fn forget_error_logs_and_renders() {
+        fn forget_error_is_shown() {
             let mut model = model_with_ready_state();
             let _ = handle(
-                WifiEvent::ForgetNetworkResponse(Err("not found".to_string())),
+                WifiEvent::ForgetNetworkResponse(Err(
+                    "wifi-commissioning-service did not answer within 10 s".to_string(),
+                )),
                 &mut model,
             );
-            // No crash, renders
+            assert_eq!(
+                model.error_message.as_deref(),
+                Some("wifi-commissioning-service did not answer within 10 s")
+            );
         }
 
         #[test]

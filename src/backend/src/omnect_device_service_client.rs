@@ -2,7 +2,7 @@
 
 use crate::{
     config::AppConfig,
-    http_client::{handle_http_response, is_timeout, unix_socket_client},
+    http_client::{send_with_timeout, unix_socket_client},
     services::marker,
     version::{VersionInfo, version_info},
 };
@@ -259,28 +259,7 @@ impl OmnectDeviceServiceClient {
         description: &str,
         timeout: Duration,
     ) -> Result<String> {
-        let result = async {
-            let res = request
-                .timeout(timeout)
-                .send()
-                .await
-                .context(format!("failed to send {description}"))?;
-
-            handle_http_response(res, description).await
-        }
-        .await;
-
-        // The outermost context is the text the UI shows.
-        result.map_err(|e| {
-            if is_timeout(&e) {
-                e.context(format!(
-                    "omnect-device-service did not answer within {} s",
-                    timeout.as_secs()
-                ))
-            } else {
-                e
-            }
-        })
+        send_with_timeout(request, description, "omnect-device-service", timeout).await
     }
 }
 
@@ -546,10 +525,9 @@ mod tests {
 
     mod request_timeout {
         use super::*;
-        use crate::http_client::handle_service_result;
+        use crate::http_client::{handle_service_result, is_timeout, silent_socket};
         use actix_web::{body::to_bytes, http::StatusCode};
         use tempfile::TempDir;
-        use tokio::net::UnixListener;
 
         const SHORT: Duration = Duration::from_millis(100);
         const LONG: Duration = Duration::from_secs(3600);
@@ -561,19 +539,7 @@ mod tests {
         /// timeout set by `short` is short, so a request that times out proves that it
         /// uses this timeout.
         fn silent_ods(short: fn(&mut RequestTimeouts)) -> (TempDir, OmnectDeviceServiceClient) {
-            let dir = TempDir::new().expect("failed to create temp dir");
-            let path = dir.path().join("ods.sock");
-            let listener = UnixListener::bind(&path).expect("failed to bind socket");
-
-            tokio::spawn(async move {
-                while let Ok((stream, _)) = listener.accept().await {
-                    // keep the connection open without answering
-                    tokio::spawn(async move {
-                        let _stream = stream;
-                        std::future::pending::<()>().await;
-                    });
-                }
-            });
+            let (dir, path) = silent_socket::bind();
 
             let mut timeouts = RequestTimeouts {
                 status: LONG,
