@@ -1,5 +1,10 @@
 import { test, expect, Page } from '@playwright/test';
-import { mockConfig, mockLoginSuccess, mockRequireSetPassword } from './fixtures/mock-api';
+import {
+  DEFAULT_TIMEOUT_SETTINGS,
+  mockConfig,
+  mockLoginSuccess,
+  mockRequireSetPassword,
+} from './fixtures/mock-api';
 import { mockHealthcheck } from './fixtures/test-setup';
 import { publishToWebsocket } from './fixtures/websocket';
 
@@ -40,13 +45,32 @@ async function mockWifiStatus(page: Page, state = 'idle', ssid: string | null = 
   });
 }
 
-async function mockWifiScanStart(page: Page) {
-  await page.route('**/wifi/scan', async (route) => {
-    if (route.request().method() === 'POST') {
+const WCS_TIMEOUT_ERROR = 'wifi-commissioning-service did not answer within 10 s';
+
+async function mockSettings(page: Page) {
+  await page.route('**/api/settings', async (route) => {
+    if (route.request().method() === 'GET') {
       await route.fulfill({
         status: 200,
         contentType: 'application/json',
-        body: JSON.stringify({ status: 'ok', state: 'scanning' }),
+        body: JSON.stringify(DEFAULT_TIMEOUT_SETTINGS),
+      });
+    } else {
+      await route.continue();
+    }
+  });
+}
+
+async function mockWifiScanStart(
+  page: Page,
+  response = { status: 200, body: JSON.stringify({ status: 'ok', state: 'scanning' }) },
+) {
+  await page.route('**/wifi/scan', async (route) => {
+    if (route.request().method() === 'POST') {
+      await route.fulfill({
+        status: response.status,
+        contentType: response.status === 200 ? 'application/json' : 'text/plain',
+        body: response.body,
       });
     } else {
       await route.continue();
@@ -68,10 +92,10 @@ async function mockWifiScanResults(page: Page, state = 'finished', networks: any
   });
 }
 
-async function mockWifiConnect(page: Page, succeed = true) {
+async function mockWifiConnect(page: Page, error?: { status: number; body: string }) {
   await page.route('**/wifi/connect', async (route) => {
     if (route.request().method() === 'POST') {
-      if (succeed) {
+      if (!error) {
         await route.fulfill({
           status: 200,
           contentType: 'application/json',
@@ -79,9 +103,9 @@ async function mockWifiConnect(page: Page, succeed = true) {
         });
       } else {
         await route.fulfill({
-          status: 500,
-          contentType: 'application/json',
-          body: JSON.stringify({ error: 'Connection refused' }),
+          status: error.status,
+          contentType: 'text/plain',
+          body: error.body,
         });
       }
     } else {
@@ -118,13 +142,16 @@ async function mockWifiSavedNetworks(page: Page, networks: any[] = []) {
   });
 }
 
-async function mockWifiForget(page: Page) {
+async function mockWifiForget(
+  page: Page,
+  response = { status: 200, body: JSON.stringify({ status: 'ok' }) },
+) {
   await page.route('**/wifi/networks/forget', async (route) => {
     if (route.request().method() === 'POST') {
       await route.fulfill({
-        status: 200,
-        contentType: 'application/json',
-        body: JSON.stringify({ status: 'ok' }),
+        status: response.status,
+        contentType: response.status === 200 ? 'application/json' : 'text/plain',
+        body: response.body,
       });
     } else {
       await route.continue();
@@ -352,6 +379,41 @@ test.describe('WiFi Management', () => {
     await expect(page.locator('[data-cy=wifi-disconnect-button]')).toBeVisible({ timeout: 15000 });
   });
 
+  test('scan timeout shows the error', async ({ page }) => {
+    await setupMocks(page);
+    await mockWifiScanStart(page, { status: 504, body: WCS_TIMEOUT_ERROR });
+    await loginAndNavigateWith(page);
+
+    await page.getByRole('tab', { name: /wlan0/i }).click();
+    await page.locator('[data-cy=wifi-scan-button]').click();
+
+    await expect(page.getByText(WCS_TIMEOUT_ERROR)).toBeVisible({ timeout: 10000 });
+  });
+
+  test('failed connect shows the error and ends loading', async ({ page }) => {
+    await setupMocks(page);
+    await mockSettings(page);
+    await mockWifiScanStart(page);
+    await mockWifiScanResults(page, 'finished', scanNetworks);
+    await mockWifiConnect(page, { status: 504, body: WCS_TIMEOUT_ERROR });
+    await loginAndNavigateWith(page);
+
+    await page.getByRole('tab', { name: /wlan0/i }).click();
+    await page.locator('[data-cy=wifi-scan-button]').click();
+    await expect(page.locator('[data-cy="wifi-network-HomeNetwork"]')).toBeVisible({ timeout: 10000 });
+
+    await page.locator('[data-cy="wifi-network-HomeNetwork"]').click();
+    await page.locator('[data-cy=wifi-password-input] input').fill('mypassword');
+    await page.locator('[data-cy=wifi-connect-button]').click();
+
+    await expect(page.getByText(WCS_TIMEOUT_ERROR).first()).toBeVisible({ timeout: 10000 });
+
+    // the global loading flag drives the spinner of the Save button
+    await page.locator('[data-cy="main-nav"]').getByText('Settings').click();
+    await expect(page.getByText('Operation Timeouts')).toBeVisible({ timeout: 5000 });
+    await expect(page.getByRole('button', { name: 'Save' })).not.toHaveClass(/v-btn--loading/);
+  });
+
   test('disconnect flow', async ({ page }) => {
     // Start with connected status
     await setupMocks(page);
@@ -434,6 +496,23 @@ test.describe('WiFi Management', () => {
     // OldNetwork should disappear
     await expect(page.locator('[data-cy="wifi-saved-OldNetwork"]')).not.toBeVisible({ timeout: 10000 });
     await expect(page.locator('[data-cy="wifi-saved-HomeNetwork"]')).toBeVisible();
+  });
+
+  test('failed forget shows the error', async ({ page }) => {
+    await setupMocks(page);
+    await page.unroute('**/wifi/networks');
+    await mockWifiSavedNetworks(page, savedNetworks);
+    await mockWifiForget(page, { status: 504, body: WCS_TIMEOUT_ERROR });
+    await loginAndNavigateWith(page);
+
+    await page.getByRole('tab', { name: /wlan0/i }).click();
+    await expect(page.locator('[data-cy="wifi-saved-OldNetwork"]')).toBeVisible({ timeout: 10000 });
+
+    await page.locator('[data-cy="wifi-forget-OldNetwork"]').click();
+    await page.locator('[data-cy=wifi-forget-confirm-button]').click();
+
+    await expect(page.getByText(WCS_TIMEOUT_ERROR)).toBeVisible({ timeout: 10000 });
+    await expect(page.locator('[data-cy="wifi-saved-OldNetwork"]')).toBeVisible();
   });
 });
 

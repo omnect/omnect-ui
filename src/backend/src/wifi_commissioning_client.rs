@@ -1,7 +1,7 @@
 #![cfg_attr(feature = "mock", allow(dead_code, unused_imports))]
 
 use crate::{
-    http_client::{handle_http_response, unix_socket_client},
+    http_client::{send_with_timeout, unix_socket_client},
     version::version_info,
 };
 use anyhow::{Context, Result};
@@ -13,9 +13,9 @@ pub use omnect_ui_core::types::{
     WifiForgetRequest, WifiForgetResponse, WifiSavedNetworksResponse, WifiScanResultsResponse,
     WifiScanStartedResponse, WifiServiceInfoResponse, WifiStatusResponse,
 };
-use reqwest::Client;
+use reqwest::{Client, RequestBuilder};
 use serde::Serialize;
-use std::{fmt::Debug, path::Path};
+use std::{fmt::Debug, path::Path, time::Duration};
 use trait_variant::make;
 
 // --- Client trait ---
@@ -42,9 +42,15 @@ impl Clone for MockWifiCommissioningClient {
 
 // --- Client implementation ---
 
+// wifi-commissioning-service answers each request from its own state or after a few requests to
+// wpa_supplicant; it runs scan and connect in the background. It sends its requests to
+// wpa_supplicant one at a time, and some of them wait for the answer without a timeout.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+
 #[derive(Clone)]
 pub struct WifiCommissioningServiceClient {
     client: Client,
+    timeout: Duration,
 }
 
 impl WifiCommissioningServiceClient {
@@ -137,7 +143,10 @@ impl WifiCommissioningServiceClient {
         match unix_socket_client(&path_str) {
             Ok(client) => {
                 info!("WiFi commissioning client created for socket {path_str}");
-                Some(Self { client })
+                Some(Self {
+                    client,
+                    timeout: REQUEST_TIMEOUT,
+                })
             }
             Err(e) => {
                 log::error!("Failed to create WiFi socket client at {path_str}: {e:#}");
@@ -155,43 +164,37 @@ impl WifiCommissioningServiceClient {
         let url = Self::build_url(path);
         info!("WiFi GET {url}");
 
-        let res = self
-            .client
-            .get(&url)
-            .send()
+        self.send(self.client.get(&url), &format!("WiFi GET {url}"))
             .await
-            .context(format!("failed to send GET to {url}"))?;
-
-        handle_http_response(res, &format!("WiFi GET {url}")).await
     }
 
     async fn post(&self, path: &str) -> Result<String> {
         let url = Self::build_url(path);
         info!("WiFi POST {url}");
 
-        let res = self
-            .client
-            .post(&url)
-            .send()
+        self.send(self.client.post(&url), &format!("WiFi POST {url}"))
             .await
-            .context(format!("failed to send POST to {url}"))?;
-
-        handle_http_response(res, &format!("WiFi POST {url}")).await
     }
 
     async fn post_json(&self, path: &str, body: impl Debug + Serialize) -> Result<String> {
         let url = Self::build_url(path);
         info!("WiFi POST {url} with body: {body:?}");
 
-        let res = self
-            .client
-            .post(&url)
-            .json(&body)
-            .send()
-            .await
-            .context(format!("failed to send POST to {url}"))?;
+        self.send(
+            self.client.post(&url).json(&body),
+            &format!("WiFi POST {url}"),
+        )
+        .await
+    }
 
-        handle_http_response(res, &format!("WiFi POST {url}")).await
+    async fn send(&self, request: RequestBuilder, description: &str) -> Result<String> {
+        send_with_timeout(
+            request,
+            description,
+            "wifi-commissioning-service",
+            self.timeout,
+        )
+        .await
     }
 }
 
@@ -456,6 +459,88 @@ mod tests {
                     }
                 );
             }
+        }
+    }
+
+    mod request_timeout {
+        use super::*;
+        use crate::http_client::{handle_service_result, is_timeout, silent_socket};
+        use actix_web::{body::to_bytes, http::StatusCode};
+        use tempfile::TempDir;
+
+        const SHORT: Duration = Duration::from_millis(100);
+        // ends a test whose request does not use the client timeout
+        const TEST_GUARD: Duration = Duration::from_secs(5);
+        const TIMEOUT_ERROR: &str = "wifi-commissioning-service did not answer within 0 s";
+
+        /// Client for a wifi-commissioning-service that accepts connections and never answers
+        fn silent_wcs() -> (TempDir, WifiCommissioningServiceClient) {
+            let (dir, path) = silent_socket::bind();
+            let client = WifiCommissioningServiceClient {
+                client: unix_socket_client(path.to_str().expect("invalid socket path"))
+                    .expect("failed to create client"),
+                timeout: SHORT,
+            };
+            (dir, client)
+        }
+
+        async fn expect_timeout<T: Debug>(request: impl Future<Output = Result<T>>) {
+            let e = tokio::time::timeout(TEST_GUARD, request)
+                .await
+                .expect("request did not use the client timeout")
+                .expect_err("request to a silent wifi-commissioning-service must fail");
+            assert!(is_timeout(&e), "expected a timeout, got: {e:#}");
+            assert_eq!(e.to_string(), TIMEOUT_ERROR);
+        }
+
+        #[tokio::test]
+        async fn all_requests_time_out() {
+            let (_dir, client) = silent_wcs();
+            expect_timeout(client.scan()).await;
+            expect_timeout(client.scan_results()).await;
+            expect_timeout(client.connect(WifiConnectRequest {
+                ssid: "MyNetwork".to_string(),
+                psk: "a".repeat(64),
+            }))
+            .await;
+            expect_timeout(client.disconnect()).await;
+            expect_timeout(client.status()).await;
+            expect_timeout(client.saved_networks()).await;
+            expect_timeout(client.forget_network(WifiForgetRequest {
+                ssid: "OldNetwork".to_string(),
+            }))
+            .await;
+            expect_timeout(client.service_info()).await;
+        }
+
+        #[tokio::test]
+        async fn availability_check_ends_unavailable() {
+            let (_dir, client) = silent_wcs();
+            let availability = tokio::time::timeout(TEST_GUARD, client.check_availability())
+                .await
+                .expect("availability check did not use the client timeout");
+            assert_eq!(
+                availability,
+                WifiAvailability::Unavailable {
+                    socket_present: true,
+                    version_info: None,
+                }
+            );
+        }
+
+        #[tokio::test]
+        async fn timeout_is_answered_with_gateway_timeout() {
+            let (_dir, client) = silent_wcs();
+            let result = tokio::time::timeout(TEST_GUARD, client.disconnect())
+                .await
+                .expect("request did not use the client timeout");
+            let res = handle_service_result(result.map(|_| ()), "wifi_disconnect");
+
+            assert_eq!(res.status(), StatusCode::GATEWAY_TIMEOUT);
+            let body = to_bytes(res.into_body())
+                .await
+                .expect("failed to read body");
+            assert_eq!(body, TIMEOUT_ERROR.as_bytes());
         }
     }
 
