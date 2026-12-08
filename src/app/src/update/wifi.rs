@@ -128,6 +128,7 @@ pub fn handle(event: WifiEvent, model: &mut Model) -> Command<Effect, Event> {
         }
 
         WifiEvent::ScanResponse(result) => {
+            model.stop_loading();
             if let Err(e) = result {
                 with_ready_state!(
                     model,
@@ -289,6 +290,7 @@ pub fn handle(event: WifiEvent, model: &mut Model) -> Command<Effect, Event> {
         }
 
         WifiEvent::ConnectResponse(result) => {
+            model.stop_loading();
             if let Err(e) = result {
                 with_ready_state!(
                     model,
@@ -305,7 +307,6 @@ pub fn handle(event: WifiEvent, model: &mut Model) -> Command<Effect, Event> {
                 )
             } else {
                 // Connect accepted; schedule first poll tick
-                model.stop_loading();
                 Command::all([render(), schedule_connect_poll()])
             }
         }
@@ -472,8 +473,7 @@ pub fn handle(event: WifiEvent, model: &mut Model) -> Command<Effect, Event> {
         WifiEvent::ForgetNetworkResponse(result) => {
             model.stop_loading();
             if let Err(e) = result {
-                log::error!("Failed to forget network: {e}");
-                render()
+                model.set_error_and_render(e)
             } else {
                 // Auto-refresh saved networks and status after forget
                 Command::all([
@@ -646,6 +646,16 @@ mod tests {
 
             if let WifiState::Ready { scan_state, .. } = &model.wifi_state {
                 assert_eq!(*scan_state, WifiScanState::Error("scan failed".to_string()));
+            }
+        }
+
+        #[test]
+        fn scan_response_clears_loading() {
+            for result in [Ok(()), Err("scan failed".to_string())] {
+                let mut model = model_with_ready_state();
+                model.start_loading();
+                let _ = handle(WifiEvent::ScanResponse(result), &mut model);
+                assert!(!model.is_loading);
             }
         }
 
@@ -836,6 +846,17 @@ mod tests {
         }
 
         #[test]
+        fn connect_error_clears_loading() {
+            let mut model = model_with_ready_state();
+            model.start_loading();
+            let _ = handle(
+                WifiEvent::ConnectResponse(Err("auth failed".to_string())),
+                &mut model,
+            );
+            assert!(!model.is_loading);
+        }
+
+        #[test]
         fn connect_poll_timeout() {
             let mut model = model_with_ready_state();
             if let WifiState::Ready {
@@ -928,13 +949,18 @@ mod tests {
         use super::*;
 
         #[test]
-        fn forget_error_logs_and_renders() {
+        fn forget_error_is_shown() {
             let mut model = model_with_ready_state();
             let _ = handle(
-                WifiEvent::ForgetNetworkResponse(Err("not found".to_string())),
+                WifiEvent::ForgetNetworkResponse(Err(
+                    "wifi-commissioning-service did not answer within 10 s".to_string(),
+                )),
                 &mut model,
             );
-            // No crash, renders
+            assert_eq!(
+                model.error_message.as_deref(),
+                Some("wifi-commissioning-service did not answer within 10 s")
+            );
         }
 
         #[test]

@@ -8,7 +8,7 @@
 
 use crate::{
     config::AppConfig,
-    http_client::handle_service_result,
+    http_client::{handle_service_result, service_error_response},
     keycloak_client::SingleSignOnProvider,
     omnect_device_service_client::{DeviceServiceClient, FactoryReset, RunUpdate},
     services::{
@@ -354,7 +354,7 @@ pub async fn wifi_scan_results(wifi: web::Data<WifiClient>) -> impl Responder {
         Ok(results) => HttpResponse::Ok().json(&results),
         Err(e) => {
             error!("wifi_scan_results failed: {e:#}");
-            HttpResponse::InternalServerError().body(e.to_string())
+            service_error_response(&e)
         }
     }
 }
@@ -384,7 +384,7 @@ pub async fn wifi_status(wifi: web::Data<WifiClient>) -> impl Responder {
         Ok(status) => HttpResponse::Ok().json(&status),
         Err(e) => {
             error!("wifi_status failed: {e:#}");
-            HttpResponse::InternalServerError().body(e.to_string())
+            service_error_response(&e)
         }
     }
 }
@@ -396,7 +396,7 @@ pub async fn wifi_saved_networks(wifi: web::Data<WifiClient>) -> impl Responder 
         Ok(networks) => HttpResponse::Ok().json(&networks),
         Err(e) => {
             error!("wifi_saved_networks failed: {e:#}");
-            HttpResponse::InternalServerError().body(e.to_string())
+            service_error_response(&e)
         }
     }
 }
