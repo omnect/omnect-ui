@@ -362,7 +362,7 @@ impl NetworkConfigService {
     {
         info!("apply network config");
 
-        Self::backup_current_network_config(&network.name)?;
+        Self::backup_current_network_config(service_client, &network.name).await?;
 
         if let Err(e) = Self::activate_network_config(
             service_client,
@@ -407,9 +407,13 @@ impl NetworkConfigService {
 
     /// Backup the config file of the interface
     ///
-    /// Without a config file of its own, the interface uses a file that omnect-ui does not
-    /// change. A marker then tells the rollback to remove the written file.
-    fn backup_current_network_config(network_name: &str) -> Result<()> {
+    /// Without a config file of its own, the interface must be known to omnect-device-service,
+    /// and a marker tells the rollback to remove the written file.
+    #[allow(clippy::future_not_send)]
+    async fn backup_current_network_config<T>(service_client: &T, network_name: &str) -> Result<()>
+    where
+        T: DeviceServiceClient,
+    {
         info!("backup {network_name}");
 
         let config_file = network_config_file!(network_name);
@@ -421,6 +425,21 @@ impl NetworkConfigService {
         Self::remove_if_exists(&no_config_marker)?;
 
         if !Self::copy_if_exists(&config_file, &backup_file)? {
+            // `[Match] Name=` takes globs, so a name that is not an interface, e.g. `*`, could
+            // match every interface.
+            let status = service_client
+                .status()
+                .await
+                .context("failed to get device status")?;
+            anyhow::ensure!(
+                status
+                    .network_status
+                    .network_interfaces
+                    .iter()
+                    .any(|iface| iface.name == network_name),
+                "failed to find network interface {network_name}"
+            );
+
             info!("no backup: {network_name} has no config file of its own");
             fs::write(&no_config_marker, "")
                 .context(format!("failed to write {}", no_config_marker.display()))?;
@@ -743,7 +762,7 @@ mod tests {
 
     mod restore_on_error {
         use super::*;
-        use crate::omnect_device_service_client::MockDeviceServiceClient;
+        use crate::omnect_device_service_client::{MockDeviceServiceClient, Status};
         use mockall::Sequence;
 
         const OLD_CONFIG: &str = "[Match]\nName=old\n";
@@ -755,7 +774,13 @@ mod tests {
             fs::create_dir_all(network_dir()).expect("failed to create network dir");
             let config_file = network_config_file!(name);
             let backup_file = network_backup_file!(name);
-            for file in [&config_file, &backup_file, &network_no_config_marker!(name)] {
+            let other_file = network_path!(format!("20-{name}.network"));
+            for file in [
+                &config_file,
+                &backup_file,
+                &network_no_config_marker!(name),
+                &other_file,
+            ] {
                 NetworkConfigService::remove_if_exists(file).expect("failed to remove file");
             }
             (config_file, backup_file)
@@ -790,6 +815,25 @@ mod tests {
             client
         }
 
+        /// Status that lists the interface `name`
+        fn expect_status_with_interface(client: &mut MockDeviceServiceClient, name: &str) {
+            let status = serde_json::json!({
+                "NetworkStatus": {"network_status": [{
+                    "online": true,
+                    "ipv4": {"addrs": []},
+                    "file": "/lib/systemd/network/80-wired.network",
+                    "name": name,
+                }]},
+                "SystemInfo": {"fleet_id": null, "omnect_device_service_version": "0.46.1"},
+                "UpdateValidationStatus": {"status": "Succeeded"},
+            });
+            client.expect_status().returning(move || {
+                let status: Status =
+                    serde_json::from_value(status.clone()).expect("invalid status");
+                Box::pin(async move { Ok(status) })
+            });
+        }
+
         #[tokio::test]
         async fn failed_reload_restores_and_reloads_previous_config() {
             let (config_file, backup_file) = clean_files("restore0");
@@ -820,7 +864,8 @@ mod tests {
         #[tokio::test]
         async fn failed_reload_removes_config_without_backup() {
             let (config_file, _) = clean_files("restore2");
-            let client = client_with_reloads(&[false, true]);
+            let mut client = client_with_reloads(&[false, true]);
+            expect_status_with_interface(&mut client, "restore2");
 
             let result =
                 NetworkConfigService::set_network_config(&client, &request("restore2")).await;
@@ -833,7 +878,8 @@ mod tests {
         async fn backup_from_earlier_change_is_not_restored() {
             let (config_file, backup_file) = clean_files("restore3");
             fs::write(&backup_file, OLD_CONFIG).expect("failed to write backup");
-            let client = client_with_reloads(&[false, true]);
+            let mut client = client_with_reloads(&[false, true]);
+            expect_status_with_interface(&mut client, "restore3");
 
             let result =
                 NetworkConfigService::set_network_config(&client, &request("restore3")).await;
@@ -871,6 +917,19 @@ mod tests {
             assert!(!network_no_config_marker!("restore5").exists());
         }
 
+        #[tokio::test]
+        async fn unknown_interface_is_rejected() {
+            let (config_file, _) = clean_files("*");
+            let mut client = MockDeviceServiceClient::new();
+            expect_status_with_interface(&mut client, "eth0");
+
+            let result = NetworkConfigService::set_network_config(&client, &request("*")).await;
+
+            assert!(result.is_err());
+            assert!(!config_file.exists());
+            assert!(!network_no_config_marker!("*").exists());
+        }
+
         /// Writes another config file in the network directory that matches `name`
         fn write_other_config(name: &str) -> PathBuf {
             let other_file = network_path!(format!("20-{name}.network"));
@@ -881,7 +940,8 @@ mod tests {
         #[tokio::test]
         async fn failed_reload_keeps_other_config_as_only_config() {
             let (config_file, _) = clean_files("restore7");
-            let client = client_with_reloads(&[false, true]);
+            let mut client = client_with_reloads(&[false, true]);
+            expect_status_with_interface(&mut client, "restore7");
             let other_file = write_other_config("restore7");
 
             let result =
@@ -895,7 +955,8 @@ mod tests {
         #[tokio::test]
         async fn rollback_keeps_other_config_as_only_config() {
             let (config_file, _) = clean_files("restore8");
-            let client = client_with_reloads(&[true]);
+            let mut client = client_with_reloads(&[true]);
+            expect_status_with_interface(&mut client, "restore8");
             let other_file = write_other_config("restore8");
 
             NetworkConfigService::set_network_config(&client, &request("restore8"))
