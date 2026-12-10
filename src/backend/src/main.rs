@@ -38,7 +38,7 @@ use actix_web_static_files::ResourceFiles;
 use anyhow::{Context, Result};
 use env_logger::{Builder, Env, Target};
 use log::{debug, error, info};
-use rustls::crypto::{CryptoProvider, ring::default_provider};
+use rustls::crypto::{CryptoProvider, aws_lc_rs::default_provider};
 use std::{io::Write, sync::Mutex, time::Duration};
 use tokio::{
     signal::unix::{SignalKind, signal},
