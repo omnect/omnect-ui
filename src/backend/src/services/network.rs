@@ -47,7 +47,7 @@ macro_rules! network_no_config_marker {
 
 macro_rules! network_rollback_file {
     () => {
-        Path::new("/tmp/network_rollback.json")
+        rollback_dir().join("network_rollback.json")
     };
 }
 
@@ -75,6 +75,16 @@ fn network_dir() -> PathBuf {
 #[cfg(any(test, feature = "mock"))]
 fn network_dir() -> PathBuf {
     std::env::temp_dir().join("omnect-ui-test").join("network")
+}
+
+#[cfg(not(any(test, feature = "mock")))]
+fn rollback_dir() -> PathBuf {
+    PathBuf::from("/tmp/")
+}
+
+#[cfg(any(test, feature = "mock"))]
+fn rollback_dir() -> PathBuf {
+    std::env::temp_dir().join("omnect-ui-test")
 }
 
 fn rollback_timeout_secs() -> u64 {
@@ -170,7 +180,7 @@ impl NetworkConfigService {
             let rollback: Rollback = serde_json::from_reader(
                 std::fs::OpenOptions::new()
                     .read(true)
-                    .open(path)
+                    .open(&path)
                     .context(format!("failed to open rollback file: {}", path.display()))?,
             )
             .context(format!(
@@ -288,6 +298,20 @@ impl NetworkConfigService {
         }
     }
 
+    /// Flush a file and its directory entry to disk
+    fn sync_file(path: &Path) -> Result<()> {
+        fs::File::open(path)
+            .and_then(|file| file.sync_all())
+            .context(format!("failed to sync {}", path.display()))?;
+        Self::sync_dir(path.parent().context("failed to get parent directory")?)
+    }
+
+    fn sync_dir(dir: &Path) -> Result<()> {
+        fs::File::open(dir)
+            .and_then(|dir| dir.sync_all())
+            .context(format!("failed to sync {}", dir.display()))
+    }
+
     /// Remove a file if it exists
     fn remove_if_exists(path: &Path) -> Result<()> {
         match fs::remove_file(path) {
@@ -364,15 +388,23 @@ impl NetworkConfigService {
 
         Self::backup_current_network_config(service_client, &network.name).await?;
 
+        let server_addr_changes =
+            network.is_server_addr && (network.ip_changed || switching_to_dhcp);
+        // Only create rollback if user explicitly requested it
+        let with_rollback = enable_rollback && server_addr_changes;
+
         if let Err(e) = Self::activate_network_config(
             service_client,
             network,
-            enable_rollback,
-            switching_to_dhcp,
+            with_rollback,
+            server_addr_changes,
         )
         .await
         {
             Self::restore_network_config(service_client, &network.name).await;
+            if with_rollback {
+                clear_rollback!();
+            }
             return Err(e);
         }
 
@@ -380,25 +412,28 @@ impl NetworkConfigService {
     }
 
     /// Write the network configuration and let systemd-networkd load it
+    ///
+    /// The rollback record is written first, so that a crash after the config is written
+    /// still rolls back at the next start.
     #[allow(clippy::future_not_send)]
     async fn activate_network_config<T>(
         service_client: &T,
         network: &NetworkConfigRequest,
-        enable_rollback: bool,
-        switching_to_dhcp: bool,
+        with_rollback: bool,
+        restart_server: bool,
     ) -> Result<()>
     where
         T: DeviceServiceClient,
     {
+        if with_rollback {
+            Self::create_rollback(network)?;
+        }
+
         Self::write_network_config(network)?;
         service_client.reload_network().await?;
 
-        if network.is_server_addr && (network.ip_changed || switching_to_dhcp) {
-            // Only create rollback if user explicitly requested it
-            if enable_rollback {
-                Self::create_rollback(network)?;
-            }
-            // Always restart server when server IP changes (regardless of rollback)
+        // Always restart server when server IP changes (regardless of rollback)
+        if restart_server {
             Self::trigger_server_restart()?;
         }
 
@@ -445,7 +480,12 @@ impl NetworkConfigService {
                 .context(format!("failed to write {}", no_config_marker.display()))?;
         }
 
-        Ok(())
+        // A rollback after a power loss restores from the backup or the marker
+        if no_config_marker.exists() {
+            Self::sync_file(&no_config_marker)
+        } else {
+            Self::sync_file(&backup_file)
+        }
     }
 
     /// Write network configuration to systemd-networkd file
@@ -508,26 +548,34 @@ impl NetworkConfigService {
         info!("create rollback: {rollback:?}");
 
         let path = network_rollback_file!();
+        let temp_path = path.with_extension("tmp");
 
-        serde_json::to_writer_pretty(
-            std::fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .open(path)
-                .context(format!(
-                    "failed to open rollback file for write: {}",
-                    path.display()
-                ))?,
-            &rollback,
-        )
-        .context(format!("failed to serialize rollback: {}", path.display()))
+        // Replaced by rename, so that a crash leaves the old record or the new one, never a
+        // partial one; synced, so that it is on disk before the config that it rolls back
+        let file = fs::File::create(&temp_path).context(format!(
+            "failed to create rollback file: {}",
+            temp_path.display()
+        ))?;
+        serde_json::to_writer_pretty(&file, &rollback)
+            .context(format!("failed to serialize rollback: {}", path.display()))?;
+        file.sync_all().context(format!(
+            "failed to sync rollback file: {}",
+            temp_path.display()
+        ))?;
+        fs::rename(&temp_path, &path).context(format!(
+            "failed to replace rollback file: {}",
+            path.display()
+        ))?;
+        Self::sync_dir(&rollback_dir())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // The tests share one rollback file
+    static ROLLBACK_FILE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     fn create_valid_dhcp_config() -> NetworkConfigRequest {
         NetworkConfigRequest {
@@ -751,6 +799,8 @@ mod tests {
 
         #[tokio::test]
         async fn process_pending_rollback_returns_ok_when_no_rollback_exists() {
+            let _lock = ROLLBACK_FILE_LOCK.lock().await;
+            clear_rollback!();
             let service_client = MockDeviceServiceClient::new();
 
             // This verifies the function accepts an owned MockDeviceServiceClient
@@ -903,6 +953,96 @@ mod tests {
             let config = fs::read_to_string(&config_file).unwrap();
             assert!(config.contains("192.168.1.101/24"), "got: {config}");
             assert_eq!(fs::read_to_string(&backup_file).unwrap(), OLD_CONFIG);
+        }
+
+        fn server_ip_change(name: &str) -> NetworkConfigRequest {
+            NetworkConfigRequest {
+                is_server_addr: true,
+                ip_changed: true,
+                enable_rollback: Some(true),
+                ..request(name)
+            }
+        }
+
+        #[tokio::test]
+        async fn rollback_record_is_written_before_reload() {
+            let _lock = ROLLBACK_FILE_LOCK.lock().await;
+            let _ = NetworkConfigService::setup_restart_receiver();
+            clear_rollback!();
+            let (config_file, _) = clean_files("restore7");
+            fs::write(&config_file, OLD_CONFIG).expect("failed to write config");
+            let written = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let written_at_reload = written.clone();
+            let mut client = MockDeviceServiceClient::new();
+            client.expect_reload_network().times(1).returning(move || {
+                written_at_reload.store(
+                    NetworkConfigService::rollback_exists(),
+                    std::sync::atomic::Ordering::SeqCst,
+                );
+                Box::pin(async { Ok(()) })
+            });
+
+            let result =
+                NetworkConfigService::set_network_config(&client, &server_ip_change("restore7"))
+                    .await;
+            clear_rollback!();
+
+            assert!(result.is_ok(), "{result:?}");
+            assert!(written.load(std::sync::atomic::Ordering::SeqCst));
+        }
+
+        #[tokio::test]
+        async fn failed_reload_removes_rollback_record() {
+            let _lock = ROLLBACK_FILE_LOCK.lock().await;
+            clear_rollback!();
+            let (config_file, _) = clean_files("restore8");
+            fs::write(&config_file, OLD_CONFIG).expect("failed to write config");
+            let written = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let written_at_reload = written.clone();
+            let mut client = MockDeviceServiceClient::new();
+            let mut seq = Sequence::new();
+            client
+                .expect_reload_network()
+                .times(1)
+                .in_sequence(&mut seq)
+                .returning(move || {
+                    written_at_reload.store(
+                        NetworkConfigService::rollback_exists(),
+                        std::sync::atomic::Ordering::SeqCst,
+                    );
+                    Box::pin(async { Err(anyhow::anyhow!("reload failed")) })
+                });
+            client
+                .expect_reload_network()
+                .times(1)
+                .in_sequence(&mut seq)
+                .returning(|| Box::pin(async { Ok(()) }));
+
+            let result =
+                NetworkConfigService::set_network_config(&client, &server_ip_change("restore8"))
+                    .await;
+
+            assert!(result.is_err());
+            assert!(written.load(std::sync::atomic::Ordering::SeqCst));
+            assert!(!NetworkConfigService::rollback_exists());
+        }
+
+        #[tokio::test]
+        async fn failed_reload_keeps_rollback_record_of_earlier_change() {
+            let _lock = ROLLBACK_FILE_LOCK.lock().await;
+            let (config_file, _) = clean_files("restore9");
+            fs::write(&config_file, OLD_CONFIG).expect("failed to write config");
+            NetworkConfigService::create_rollback(&server_ip_change("earlier"))
+                .expect("failed to create rollback");
+            let client = client_with_reloads(&[false, true]);
+
+            let result =
+                NetworkConfigService::set_network_config(&client, &request("restore9")).await;
+            let kept = NetworkConfigService::rollback_exists();
+            clear_rollback!();
+
+            assert!(result.is_err());
+            assert!(kept);
         }
 
         #[test]
