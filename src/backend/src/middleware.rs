@@ -154,7 +154,6 @@ pub mod tests {
     use base64::prelude::*;
     use jsonwebtoken::{EncodingKey, Header, encode, get_current_timestamp};
     use serde::{Deserialize, Serialize};
-    use std::collections::HashMap;
 
     #[derive(Debug, Serialize, Deserialize)]
     struct TestClaims {
@@ -210,7 +209,7 @@ pub mod tests {
     }
 
     fn generate_token(claim: &TestClaims) -> String {
-        let key = EncodingKey::from_secret(b"test-secret-key!");
+        let key = EncodingKey::from_secret(b"test-secret-key!").unwrap();
         encode(&Header::default(), claim, &key).unwrap()
     }
 
@@ -272,7 +271,10 @@ pub mod tests {
         let ttl = actix_web::cookie::time::Duration::seconds(ttl.try_into().unwrap());
 
         let session_value = session_store
-            .save(HashMap::from([(token_name, format!("\"{token}\""))]), &ttl)
+            .save(
+                serde_json::Map::from_iter([(token_name, token.into())]),
+                &ttl,
+            )
             .await
             .unwrap()
             .as_ref()
