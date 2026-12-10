@@ -1082,13 +1082,13 @@ mod tests {
 
         #[tokio::test]
         async fn failed_reload_keeps_other_config_as_only_config() {
-            let (config_file, _) = clean_files("restore7");
+            let (config_file, _) = clean_files("restore10");
             let mut client = client_with_reloads(&[false, true]);
-            expect_status_with_interface(&mut client, "restore7");
-            let other_file = write_other_config("restore7");
+            expect_status_with_interface(&mut client, "restore10");
+            let other_file = write_other_config("restore10");
 
             let result =
-                NetworkConfigService::set_network_config(&client, &request("restore7")).await;
+                NetworkConfigService::set_network_config(&client, &request("restore10")).await;
 
             assert!(result.is_err());
             assert!(!config_file.exists());
@@ -1097,15 +1097,15 @@ mod tests {
 
         #[tokio::test]
         async fn rollback_keeps_other_config_as_only_config() {
-            let (config_file, _) = clean_files("restore8");
+            let (config_file, _) = clean_files("restore11");
             let mut client = client_with_reloads(&[true]);
-            expect_status_with_interface(&mut client, "restore8");
-            let other_file = write_other_config("restore8");
+            expect_status_with_interface(&mut client, "restore11");
+            let other_file = write_other_config("restore11");
 
-            NetworkConfigService::set_network_config(&client, &request("restore8"))
+            NetworkConfigService::set_network_config(&client, &request("restore11"))
                 .await
                 .expect("set network config failed");
-            NetworkConfigService::rollback_network_config("restore8").expect("rollback failed");
+            NetworkConfigService::rollback_network_config("restore11").expect("rollback failed");
 
             assert!(!config_file.exists());
             assert_eq!(fs::read_to_string(&other_file).unwrap(), OTHER_CONFIG);
