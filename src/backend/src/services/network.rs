@@ -84,7 +84,10 @@ fn rollback_dir() -> PathBuf {
 
 #[cfg(any(test, feature = "mock"))]
 fn rollback_dir() -> PathBuf {
-    std::env::temp_dir().join("omnect-ui-test")
+    // Own directory: tests clear all files in the data directory
+    let dir = std::env::temp_dir().join("omnect-ui-test").join("rollback");
+    std::fs::create_dir_all(&dir).expect("failed to create rollback dir");
+    dir
 }
 
 fn rollback_timeout_secs() -> u64 {
