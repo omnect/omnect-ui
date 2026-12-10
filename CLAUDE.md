@@ -62,6 +62,21 @@ to omnect-device-service and wifi-commissioning-service on the device.
   architecture and runs the image. It expects `/tmp/api.sock` from a local
   omnect-device-service and `temp/cert.pem`, `temp/key.pem`.
 
+## Before a PR
+
+A change that affects what runs on the device (backend, frontend,
+dependencies) is tested on a device before the PR is created. Unit and
+E2E tests run against mocks, not against omnect-device-service and the
+real TLS setup. Deploy with `scripts/build-and-deploy-image.sh --deploy`
+and check:
+
+- the module runs (`sudo iotedge list`) and its log has no errors
+  (`sudo iotedge logs omnect-ui`),
+- the UI loads over HTTPS and login works,
+- the feature the change touches works.
+
+Changes to docs, CI or tests only skip this.
+
 ## UX guidelines
 
 - Main pages wrap their content in
