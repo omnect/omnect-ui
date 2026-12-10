@@ -59,12 +59,9 @@ impl TokenManager {
             exp,
         };
 
-        encode(
-            &Header::default(),
-            &claims,
-            &EncodingKey::from_secret(&self.inner.key),
-        )
-        .map_err(|e| anyhow::anyhow!("failed to create token: {e:#}"))
+        EncodingKey::from_secret(&self.inner.key)
+            .and_then(|key| encode(&Header::default(), &claims, &key))
+            .map_err(|e| anyhow::anyhow!("failed to create token: {e:#}"))
     }
 
     /// Verify a token and check if it's valid
@@ -82,12 +79,9 @@ impl TokenManager {
         validation.sub = Some(TOKEN_SUBJECT.to_string());
         validation.validate_exp = true;
 
-        decode::<Claims>(
-            token,
-            &DecodingKey::from_secret(&self.inner.key),
-            &validation,
-        )
-        .is_ok()
+        DecodingKey::from_secret(&self.inner.key)
+            .and_then(|key| decode::<Claims>(token, &key, &validation))
+            .is_ok()
     }
 }
 

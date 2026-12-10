@@ -10,7 +10,7 @@ fn main() {
 
     assert!(
         ui_dist_path.exists(),
-        "UI dist folder not found at {}. Please build the frontend first with: cd ../ui && pnpm run build",
+        "UI dist folder not found at {}. Please build the frontend first with: scripts/build-frontend.sh",
         ui_dist_path.display()
     );
 

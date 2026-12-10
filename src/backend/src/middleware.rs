@@ -154,7 +154,6 @@ pub mod tests {
     use base64::prelude::*;
     use jsonwebtoken::{EncodingKey, Header, encode, get_current_timestamp};
     use serde::{Deserialize, Serialize};
-    use std::collections::HashMap;
 
     #[derive(Debug, Serialize, Deserialize)]
     struct TestClaims {
@@ -210,7 +209,7 @@ pub mod tests {
     }
 
     fn generate_token(claim: &TestClaims) -> String {
-        let key = EncodingKey::from_secret(b"test-secret-key!");
+        let key = EncodingKey::from_secret(b"test-secret-key!").unwrap();
         encode(&Header::default(), claim, &key).unwrap()
     }
 
@@ -259,28 +258,41 @@ pub mod tests {
         .await
     }
 
-    async fn create_cookie_for_token(token: &str) -> Cookie<'_> {
-        const SESSION_ID: &str = "omnect-ui-session";
-        let token_name: String = "token".to_string();
+    const SESSION_ID: &str = "omnect-ui-session";
 
+    fn session_cookie(session_value: String) -> Cookie<'static> {
         let key = Key::from(&SESSION_SECRET);
         let mut cookie_jar = CookieJar::new();
-        let mut private_jar = cookie_jar.private_mut(&key);
+        cookie_jar
+            .private_mut(&key)
+            .add(Cookie::new(SESSION_ID, session_value));
+
+        cookie_jar.get(SESSION_ID).unwrap().clone()
+    }
+
+    async fn create_cookie_for_token(token: &str) -> Cookie<'static> {
         let session_store = CookieSessionStore::default();
 
         let ttl = get_current_timestamp() + 2 * 3600;
         let ttl = actix_web::cookie::time::Duration::seconds(ttl.try_into().unwrap());
 
         let session_value = session_store
-            .save(HashMap::from([(token_name, format!("\"{token}\""))]), &ttl)
+            .save(
+                serde_json::Map::from_iter([("token".to_string(), token.into())]),
+                &ttl,
+            )
             .await
             .unwrap()
             .as_ref()
             .to_string();
 
-        private_jar.add(Cookie::new(SESSION_ID, session_value));
+        session_cookie(session_value)
+    }
 
-        cookie_jar.get(SESSION_ID).unwrap().clone()
+    // Cookies written by actix-session 0.11 store each value as a JSON-encoded string.
+    // They must stay valid after an update.
+    fn create_legacy_cookie_for_token(token: &str) -> Cookie<'static> {
+        session_cookie(serde_json::json!({ "token": format!("\"{token}\"") }).to_string())
     }
 
     #[tokio::test]
@@ -290,6 +302,23 @@ pub mod tests {
 
         let app = create_service().await;
         let cookie = create_cookie_for_token(&token).await;
+
+        let req = test::TestRequest::default()
+            .insert_header(ContentType::plaintext())
+            .cookie(cookie)
+            .to_request();
+        let resp = test::call_service(&app, req).await;
+
+        assert!(resp.status().is_success());
+    }
+
+    #[tokio::test]
+    async fn middleware_legacy_session_cookie_should_succeed() {
+        let claim = generate_valid_claim();
+        let token = generate_token(&claim);
+
+        let app = create_service().await;
+        let cookie = create_legacy_cookie_for_token(&token);
 
         let req = test::TestRequest::default()
             .insert_header(ContentType::plaintext())
