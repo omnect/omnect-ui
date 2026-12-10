@@ -4,7 +4,7 @@ use crate::{
 };
 use anyhow::{Context, Result};
 use ini::Ini;
-use log::{debug, error, info};
+use log::{error, info};
 pub use omnect_ui_core::types::{NetworkConfigRequest, SetNetworkConfigResponse};
 use serde::{Deserialize, Serialize};
 use serde_valid::Validate;
@@ -443,69 +443,44 @@ impl NetworkConfigService {
         Ok(())
     }
 
-    /// Backup the current network configuration file
+    /// Backup the config file of the interface
     ///
-    /// # Arguments
-    /// * `service_client` - Device service client for retrieving network interfaces
-    /// * `network_name` - Name of the network interface to backup
-    ///
-    /// # Returns
-    /// Result indicating success or failure
+    /// Without a config file of its own, the interface must be known to omnect-device-service,
+    /// and a marker tells the rollback to remove the written file.
     #[allow(clippy::future_not_send)]
-    async fn backup_current_network_config<T>(
-        service_client: &T,
-        network_name: &String,
-    ) -> Result<()>
+    async fn backup_current_network_config<T>(service_client: &T, network_name: &str) -> Result<()>
     where
         T: DeviceServiceClient,
     {
         info!("backup {network_name}");
 
-        let config_file = network_config_file!(&network_name);
-        let backup_file = network_backup_file!(&network_name);
-        let no_config_marker = network_no_config_marker!(&network_name);
+        let config_file = network_config_file!(network_name);
+        let backup_file = network_backup_file!(network_name);
+        let no_config_marker = network_no_config_marker!(network_name);
 
         // left from an earlier change
         Self::remove_if_exists(&backup_file)?;
         Self::remove_if_exists(&no_config_marker)?;
 
         if !Self::copy_if_exists(&config_file, &backup_file)? {
-            info!("current config file not found ({network_name})");
-
+            // `[Match] Name=` takes globs, so a name that is not an interface, e.g. `*`, could
+            // match every interface.
             let status = service_client
                 .status()
                 .await
                 .context("failed to get device status")?;
-
-            debug!(
-                "network interfaces: {:?}",
-                status.network_status.network_interfaces
+            anyhow::ensure!(
+                status
+                    .network_status
+                    .network_interfaces
+                    .iter()
+                    .any(|iface| iface.name == network_name),
+                "failed to find network interface {network_name}"
             );
 
-            // find network file
-            let file = &status
-                .network_status
-                .network_interfaces
-                .iter()
-                .find(|iface| iface.name == *network_name)
-                .context("failed to find network interface")?
-                .file;
-            let file_name = file
-                .file_name()
-                .context("failed to get network file name")?;
-
-            // map to internal mount
-            let config_file = network_path!(file_name);
-            log::debug!("config file is {}", config_file.display());
-
-            if !Self::copy_if_exists(&config_file, &backup_file)? {
-                info!(
-                    "no backup: {network_name} uses {}, which is not in the network directory",
-                    file.display()
-                );
-                fs::write(&no_config_marker, "")
-                    .context(format!("failed to write {}", no_config_marker.display()))?;
-            }
+            info!("no backup: {network_name} has no config file of its own");
+            fs::write(&no_config_marker, "")
+                .context(format!("failed to write {}", no_config_marker.display()))?;
         }
 
         // A rollback after a power loss restores from the backup or the marker
@@ -844,6 +819,7 @@ mod tests {
         use mockall::Sequence;
 
         const OLD_CONFIG: &str = "[Match]\nName=old\n";
+        const OTHER_CONFIG: &str = "[Match]\nType=ether\n";
         const FIRST_RELOAD_ERROR: &str = "reload 0 failed";
 
         /// Removes the files of `name` from an earlier run, returns the config and backup path
@@ -851,7 +827,13 @@ mod tests {
             fs::create_dir_all(network_dir()).expect("failed to create network dir");
             let config_file = network_config_file!(name);
             let backup_file = network_backup_file!(name);
-            for file in [&config_file, &backup_file, &network_no_config_marker!(name)] {
+            let other_file = network_path!(format!("20-{name}.network"));
+            for file in [
+                &config_file,
+                &backup_file,
+                &network_no_config_marker!(name),
+                &other_file,
+            ] {
                 NetworkConfigService::remove_if_exists(file).expect("failed to remove file");
             }
             (config_file, backup_file)
@@ -886,8 +868,8 @@ mod tests {
             client
         }
 
-        /// Status in which `name` uses a config file outside of the network directory
-        fn expect_status_outside_network_dir(client: &mut MockDeviceServiceClient, name: &str) {
+        /// Status that lists the interface `name`
+        fn expect_status_with_interface(client: &mut MockDeviceServiceClient, name: &str) {
             let status = serde_json::json!({
                 "NetworkStatus": {"network_status": [{
                     "online": true,
@@ -936,7 +918,7 @@ mod tests {
         async fn failed_reload_removes_config_without_backup() {
             let (config_file, _) = clean_files("restore2");
             let mut client = client_with_reloads(&[false, true]);
-            expect_status_outside_network_dir(&mut client, "restore2");
+            expect_status_with_interface(&mut client, "restore2");
 
             let result =
                 NetworkConfigService::set_network_config(&client, &request("restore2")).await;
@@ -950,7 +932,7 @@ mod tests {
             let (config_file, backup_file) = clean_files("restore3");
             fs::write(&backup_file, OLD_CONFIG).expect("failed to write backup");
             let mut client = client_with_reloads(&[false, true]);
-            expect_status_outside_network_dir(&mut client, "restore3");
+            expect_status_with_interface(&mut client, "restore3");
 
             let result =
                 NetworkConfigService::set_network_config(&client, &request("restore3")).await;
@@ -1076,6 +1058,57 @@ mod tests {
 
             assert!(!config_file.exists());
             assert!(!network_no_config_marker!("restore5").exists());
+        }
+
+        #[tokio::test]
+        async fn unknown_interface_is_rejected() {
+            let (config_file, _) = clean_files("*");
+            let mut client = MockDeviceServiceClient::new();
+            expect_status_with_interface(&mut client, "eth0");
+
+            let result = NetworkConfigService::set_network_config(&client, &request("*")).await;
+
+            assert!(result.is_err());
+            assert!(!config_file.exists());
+            assert!(!network_no_config_marker!("*").exists());
+        }
+
+        /// Writes another config file in the network directory that matches `name`
+        fn write_other_config(name: &str) -> PathBuf {
+            let other_file = network_path!(format!("20-{name}.network"));
+            fs::write(&other_file, OTHER_CONFIG).expect("failed to write other config");
+            other_file
+        }
+
+        #[tokio::test]
+        async fn failed_reload_keeps_other_config_as_only_config() {
+            let (config_file, _) = clean_files("restore10");
+            let mut client = client_with_reloads(&[false, true]);
+            expect_status_with_interface(&mut client, "restore10");
+            let other_file = write_other_config("restore10");
+
+            let result =
+                NetworkConfigService::set_network_config(&client, &request("restore10")).await;
+
+            assert!(result.is_err());
+            assert!(!config_file.exists());
+            assert_eq!(fs::read_to_string(&other_file).unwrap(), OTHER_CONFIG);
+        }
+
+        #[tokio::test]
+        async fn rollback_keeps_other_config_as_only_config() {
+            let (config_file, _) = clean_files("restore11");
+            let mut client = client_with_reloads(&[true]);
+            expect_status_with_interface(&mut client, "restore11");
+            let other_file = write_other_config("restore11");
+
+            NetworkConfigService::set_network_config(&client, &request("restore11"))
+                .await
+                .expect("set network config failed");
+            NetworkConfigService::rollback_network_config("restore11").expect("rollback failed");
+
+            assert!(!config_file.exists());
+            assert_eq!(fs::read_to_string(&other_file).unwrap(), OTHER_CONFIG);
         }
 
         #[test]
