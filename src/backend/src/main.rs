@@ -37,7 +37,7 @@ use actix_web::{
 use actix_web_static_files::ResourceFiles;
 use anyhow::{Context, Result};
 use env_logger::{Builder, Env, Target};
-use log::{debug, error, info, warn};
+use log::{debug, error, info};
 use rustls::crypto::{CryptoProvider, ring::default_provider};
 use std::{io::Write, sync::Mutex, time::Duration};
 use tokio::{
@@ -138,10 +138,6 @@ fn initialize() -> Result<()> {
 
     KeycloakProvider::create_frontend_config_file()
         .context("failed to create frontend config file")?;
-
-    if NetworkConfigService::rollback_exists() {
-        warn!("unexpectedly started with pending network rollback");
-    }
 
     Ok(())
 }
